@@ -105,15 +105,6 @@ jobs:
             --windows-icon-from-ico=static/logo.ico \
             main.py
 
-      # 兜底：先把 exe 存为 GitHub artifact，避免制品上传环节失败时丢掉整个构建
-      # - name: Upload build artifact
-      #   uses: actions/upload-artifact@v4
-      #   with:
-      #     name: matting-cutout-${{ steps.ver.outputs.version }}
-      #     path: demo/dist/matting-cutout-*.exe
-      #     if-no-files-found: error
-      #     retention-days: 14
-
       # 上传到阿里云 云效 Packages 通用制品库（分块上传脚本）
       - name: Upload exe to Aliyun Generic Artifact
         shell: pwsh
