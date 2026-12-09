@@ -1,6 +1,6 @@
-name: Build & Release Windows
+name: Build Windows exe & Publish to Aliyun Packages
 
-# 触发：push 到 main/master 时构建并上传产物；打 v* 标签时构建并发布 GitHub Release
+# 触发：push 到 main/master 或打 v* 标签时构建；产物上传到阿里云通用制品库（tag 名即版本号）
 on:
   push:
     branches:
@@ -21,9 +21,10 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
-# GITHUB_TOKEN 权限：创建 Release 需要 contents 写权限
+# GITHUB_TOKEN 权限：不再创建 GitHub Release，contents 只需读；upload-artifact 兜底需要 actions 写
 permissions:
-  contents: write
+  contents: read
+  actions: write
 
 jobs:
   build:
@@ -32,10 +33,35 @@ jobs:
     steps:
       - name: Clone Codeup private repo into demo
         env:
+          CODEUP_USER: ${{ secrets.CODEUP_USERNAME }}
           CODEUP_TOKEN: ${{ secrets.CODEUP_TOKEN }}
-        # 注意仓库地址保持统一
+        # Codeup 不认 GitLab 的 oauth2 占位用户名；空 secret 也会静默变成 "https://oauth2:@..."
+        # 凭证通过 http.extraheader 传递，不写进 URL，日志里不会出现
         run: |
-          git clone "https://oauth2:${env:CODEUP_TOKEN}@codeup.aliyun.com/zheniz0322/Python/GUI/PySide6/matting-destop.git" demo
+          if ([string]::IsNullOrWhiteSpace($env:CODEUP_TOKEN)) {
+            Write-Host "::error::CODEUP_TOKEN 为空，确认 Secrets 名称完全一致（区分大小写），且不是加在某个 environment 下"
+            exit 1
+          }
+          Write-Host "CODEUP_TOKEN length = $($env:CODEUP_TOKEN.Length), CODEUP_USERNAME present = $([bool]$env:CODEUP_USER)"
+
+          $repo = 'https://codeup.aliyun.com/zheniz0322/Python/GUI/PySide6/matting-destop.git'
+          $combos = @()
+          if ($env:CODEUP_USER) { $combos += @{ name = 'CODEUP_USERNAME:token'; value = "$($env:CODEUP_USER):$($env:CODEUP_TOKEN)" } }
+          $combos += @{ name = 'token:token'; value = "$($env:CODEUP_TOKEN):$($env:CODEUP_TOKEN)" }
+          $combos += @{ name = 'oauth2:token'; value = "oauth2:$($env:CODEUP_TOKEN)" }
+
+          foreach ($c in $combos) {
+            if (Test-Path demo) { Remove-Item -Recurse -Force demo }
+            $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($c.value))
+            Write-Host "--> 尝试认证方式: $($c.name)"
+            git -c credential.interactive=false -c "http.extraheader=Authorization: Basic $b64" clone --depth 1 $repo demo
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "克隆成功，可用认证方式: $($c.name)（下次可只配 CODEUP_USERNAME 为该用户名）"
+              exit 0
+            }
+          }
+          Write-Host "::error::三种用户名组合均被 Codeup 拒绝（未认证）。检查令牌是否含「代码管理-读取」权限、账号是否为该私有库成员、令牌是否过期"
+          exit 1
         shell: pwsh
 
       - name: Setup Python
@@ -45,11 +71,13 @@ jobs:
           cache: 'pip'
 
       - name: Install dependencies
+        working-directory: demo
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Build Qt resources
+        working-directory: demo
         run: pyside6-rcc static/resources.qrc -o resources.py
 
       - name: Resolve version
@@ -66,6 +94,7 @@ jobs:
 
       - name: Package with Nuitka
         shell: bash
+        working-directory: demo
         run: |
           python -m nuitka \
             --output-dir=dist \
@@ -79,26 +108,61 @@ jobs:
             --windows-icon-from-ico=static/logo.ico \
             main.py
 
-      - name: Locate built executable
-        id: exe
-        shell: bash
-        run: |
-          file=$(ls dist/matting-cutout-*.exe | head -n 1)
-          echo "path=${file}" >> "$GITHUB_OUTPUT"
-          echo "Built: ${file}"
-
+      # 兜底：先把 exe 存为 GitHub artifact，避免制品上传环节失败时丢掉整个构建
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: matting-cutout-${{ steps.ver.outputs.version }}
-          path: ${{ steps.exe.outputs.path }}
+          path: demo/dist/matting-cutout-*.exe
           if-no-files-found: error
+          retention-days: 14
 
-      - name: Create / update GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: ${{ steps.exe.outputs.path }}
-          generate_release_notes: true
-          draft: false
-          prerelease: false
+      # 上传到阿里云 云效 Packages 通用制品库（分块上传脚本）
+      - name: Upload exe to Aliyun Generic Artifact
+        shell: pwsh
+        env:
+          REPO_URL: ${{ vars.ALIYUN_GENERIC_REPO_URL }}
+          USERNAME: ${{ secrets.GENERAL_ALIYUN_PRODUCT_USERNAME }}
+          PASSWORD: ${{ secrets.GENERAL_ALIYUN_PRODUCT_PASSWORD }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          # 制品库地址：优先用仓库 Variables 里的 ALIYUN_GENERIC_REPO_URL，没配则用下面默认值
+          if ([string]::IsNullOrWhiteSpace($env:REPO_URL)) {
+            $env:REPO_URL = 'https://packages.aliyun.com/api/protocol/60b5e1fcdbbed34fe0f0a580/generic/repo-qamcm'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:USERNAME) -or [string]::IsNullOrWhiteSpace($env:PASSWORD)) {
+            Write-Host "::error::GENERAL_ALIYUN_PRODUCT_USERNAME / GENERAL_ALIYUN_PRODUCT_PASSWORD 为空，请先在 Secrets 中配置"
+            exit 1
+          }
+
+          # 递归定位产物，不依赖上一步的 working-directory 语义
+          $exe = Get-ChildItem -Path . -Recurse -Filter 'matting-cutout-*.exe' -File |
+                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $exe) { Write-Host "::error::找不到 matting-cutout-*.exe 产物"; exit 1 }
+          Write-Host "待上传: $($exe.FullName) ($([math]::Round($exe.Length/1MB,2)) MB)"
+
+          # 版本号去掉前缀 v：v2.6.1 -> 2.6.1
+          $ver = $env:VERSION -replace '^v', ''
+          # 脚本支持 PACKAGES_PASSWORD 环境变量，避免密码出现在命令行 argv 里
+          $env:PACKAGES_PASSWORD = $env:PASSWORD
+
+          $uploader = Join-Path $env:RUNNER_TEMP 'chunk_upload.py'
+          Invoke-WebRequest -UseBasicParsing `
+            -Uri 'https://agent-install-beijing.oss-cn-beijing.aliyuncs.com/packages_upload/chunk_upload.py' `
+            -OutFile $uploader
+          python -c "import requests" 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) { python -m pip install --quiet requests }
+
+          # 制品坐标：file-path/file-name/version 共同构成下载 URL
+          # <repo-url>/files/matting-destop/releases/<exe 文件名>?version=<ver>&fileName=<exe 文件名>
+          python $uploader `
+            --repo-url $env:REPO_URL `
+            --file-path 'matting-destop/releases' `
+            --version $ver `
+            --file-name $exe.Name `
+            --file $exe.FullName `
+            --username $env:USERNAME
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::通用制品上传失败（exit $LASTEXITCODE），常见原因：制品库 ID/组织 ID 不对、账号无写入权限、同版本已存在"
+            exit 1
+          }
