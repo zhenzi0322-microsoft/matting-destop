@@ -3,9 +3,6 @@ name: Build Windows exe & Publish to Aliyun Packages
 # 触发：push 到 main/master 或打 v* 标签时构建；产物上传到阿里云通用制品库（tag 名即版本号）
 on:
   push:
-    branches:
-      - main
-      - master
     tags:
       - 'v*'
   # 允许在 Actions 页面手动触发，并可填写版本号
