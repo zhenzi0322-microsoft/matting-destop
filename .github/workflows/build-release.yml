@@ -147,7 +147,7 @@ jobs:
             --repo-url $env:REPO_URL `
             --file-path 'matting-destop/releases' `
             --version $ver `
-            --file-name 'matting-cutout' `
+            --file-name "matting-cutout-$ver.exe" `
             --file $exe.FullName `
             --username $env:USERNAME
           if ($LASTEXITCODE -ne 0) {
